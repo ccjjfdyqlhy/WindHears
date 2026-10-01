@@ -1,0 +1,36 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.venv/
+venv/
+
+# ---- Node / wrangler（worker）----
+node_modules/
+.wrangler/
+.dev.vars
+
+# ---- WindHears 本地数据与敏感文件（绝不能入库）----
+*.asc            # GPG 私钥备份
+*.whcard         # 名片（不含秘密，但属于本地交换物）
+*.db             # SQLCipher 数据库
+media/
+config.json      # 侧车配置（含 Argon2 盐）
+
+# ---- IDE / OS ----
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ---- 文档不入库 ----
+README.md
+DEPLOY.md

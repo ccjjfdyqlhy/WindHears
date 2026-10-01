@@ -1,0 +1,11 @@
+# WindHears 盲中继 Worker 配置。
+# 部署前需要把下面 id 替换为你自己创建的 KV namespace id，
+# 完整步骤见仓库根目录 DEPLOY.md。
+
+name = "windhears-relay"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+
+[[kv_namespaces]]
+binding = "RELAY_KV"
+id = "KV namespace id"

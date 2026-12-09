@@ -1,11 +1,16 @@
-# WindHears 盲中继 Worker 配置。
-# 部署前需要把下面 id 替换为你自己创建的 KV namespace id，
-# 完整步骤见仓库根目录 DEPLOY.md。
+# WindHears 盲中继 Worker 配置（Durable Objects 版）。
+# 完整部署步骤见仓库根目录 DEPLOY.md。
 
 name = "windhears-relay"
 main = "src/index.js"
 compatibility_date = "2026-09-01"
 
-[[kv_namespaces]]
-binding = "RELAY_KV"
-id = "KV namespace id"
+# 每个 comm_addr 对应一个 Inbox Durable Object 实例，密文存在实例自带的 SQLite 里。
+[[durable_objects.bindings]]
+name = "INBOX"
+class_name = "Inbox"
+
+# v1：启用 SQLite 后端的 DO 类。
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Inbox"]

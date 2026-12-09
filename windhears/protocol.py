@@ -16,9 +16,24 @@ CONTENT_IMAGE_JPEG = "image/jpeg"
 
 IMAGE_TYPES = {CONTENT_IMAGE_PNG, CONTENT_IMAGE_JPEG}
 
-# GPG armored 后膨胀约 33%，原始内容控制在该上限内可保证密文 < KV 25 MiB Value 上限。
-MAX_TEXT_BYTES = 1024 * 1024
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# GPG ASCII armor 相对原文的膨胀系数：base64 是 4/3，再加每 64 字符一个换行、
+# 以及 armor 头尾固定开销。用于把「中继允许的密文字节数」换算成「原文上限」。
+ARMOR_OVERHEAD_RATIO = 1.34
+ARMOR_FIXED_BYTES = 512
+
+# 默认上限（尚未拿到中继声明时用）。真正生效的上限由中继 /health 的 limits 决定，
+# 因为 Workers 免费版 10ms CPU 决定了密文不能太大（实测 1.2ms/MB）。
+DEFAULT_MAX_ENVELOPE_BYTES = 1024 * 1024
+
+# 兜底的原文上限（客户端侧硬上限，实际会被中继声明的上限进一步收紧）。
+MAX_TEXT_BYTES = 512 * 1024
+MAX_IMAGE_BYTES = 700 * 1024
+
+
+def max_raw_bytes(envelope_limit: int | None = None) -> int:
+    """给定密文字节上限，算出能塞下的原文上限。"""
+    limit = envelope_limit or DEFAULT_MAX_ENVELOPE_BYTES
+    return max(1024, int((limit - ARMOR_FIXED_BYTES) / ARMOR_OVERHEAD_RATIO))
 
 
 class ProtocolError(Exception):

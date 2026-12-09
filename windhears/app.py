@@ -15,12 +15,19 @@ from textual.widgets import Label, ListItem, ListView, Static
 from . import config, paths, protocol
 from .card import CardError, build_card, parse_card, serialize_card, verify_card
 from .crypto import CryptoError, GpgManager, Identity, normalize_fingerprint
-from .database import Database, DatabaseError, WrongPassphrase
+from .database import Database, DatabaseClosed, DatabaseError, WrongPassphrase
 from .protocol import CONTENT_IMAGE_JPEG, CONTENT_IMAGE_PNG, CONTENT_TEXT, build_payload, payload_to_json
-from .relay import RelayClient, RelayError
+from .relay import RelayClient, RelayError, RelayIncompatible
 from .sync import SyncStats, apply_retention, run_sync
 from .ui.chat import ChatScreen
-from .ui.dialogs import ImportPreviewModal, NoticeModal, PassphraseModal, PathPromptModal
+from .ui.dialogs import (
+    ContactPickerModal,
+    ImportPreviewModal,
+    NoticeModal,
+    PassphraseModal,
+    PathPromptModal,
+    TokenPromptModal,
+)
 from .ui.screens import SettingsScreen, UnlockScreen, WelcomeScreen
 from .ui.widgets import MsgInput, StatusBar, build_message_row
 
@@ -88,6 +95,7 @@ class WindHearsApp(App):
         self.relay: RelayClient | None = None
         self.current_peer: str | None = None
         self.send_mode: str = "a"
+        self.relay_limits: dict = {}          # 中继声明的容量上限（见 /health）
 
     # ---- 生命周期 ----
 
@@ -100,6 +108,12 @@ class WindHearsApp(App):
             self.push_screen(WelcomeScreen())
 
     def on_unmount(self) -> None:
+        # 先停掉后台 worker 再关库：发送/同步线程还可能在跑，
+        # 否则它们会撞上已关闭的连接（表现为 "Cannot operate on a closed database"）。
+        try:
+            self.workers.cancel_all()
+        except Exception:
+            pass
         if self.db:
             try:
                 self.db.close()
@@ -114,16 +128,25 @@ class WindHearsApp(App):
     def apply_settings(self, values: dict) -> None:
         self.db.set_config("worker_url", values["worker_url"].rstrip("/"))
         self.db.set_config("worker_token", values["worker_token"])
+        self.db.set_config("own_inbox_token", values.get("own_inbox_token", ""))
         self.db.set_config("proxy_url", values["proxy_url"].strip())
         self.db.set_config("send_mode", values["send_mode"])
         self.db.set_config("retention_hours", str(values["retention"]))
         self.db.set_config("auto_sync", "1" if values["auto_sync"] else "0")
         self.send_mode = values["send_mode"]
         url = values["worker_url"]
-        self.relay = (
-            RelayClient(url, values["worker_token"] or None, proxy=values["proxy_url"] or None) if url else None
-        )
+        self.relay = self._make_relay(url, values["worker_token"], values.get("own_inbox_token", ""))
         self._update_input_hint()
+
+    def _make_relay(self, url: str, token: str = "", own_inbox_token: str = "") -> RelayClient | None:
+        """构造中继客户端。
+
+        读取自己的信箱时用节点令牌；节点没配令牌时退回自己的信箱密钥
+        （节点令牌与信箱密钥是两级不同的东西，见 relay.py 注释）。
+        """
+        if not url:
+            return None
+        return RelayClient(url, token or own_inbox_token or None, proxy=self.cfg("proxy_url") or None)
 
     # ---- 首次启动：创建身份 ----
 
@@ -210,8 +233,8 @@ class WindHearsApp(App):
     def _enter_chat(self) -> None:
         self.send_mode = self.cfg("send_mode", "a") or "a"
         url = (self.cfg("worker_url") or "").strip()
-        self.relay = (
-            RelayClient(url, self.cfg("worker_token") or None, proxy=self.cfg("proxy_url") or None) if url else None
+        self.relay = self._make_relay(
+            url, self.cfg("worker_token") or "", self.cfg("own_inbox_token") or ""
         )
         apply_retention(self.db)
         try:
@@ -239,15 +262,25 @@ class WindHearsApp(App):
         else:
             try:
                 stats = run_sync(self.gpg, self.identity, self.db, self.relay)
+            except DatabaseClosed:
+                return  # 应用正在退出，后台线程撞上已关的库：安静收场
             except Exception as exc:  # 防御：任何异常都表现为同步失败而不是崩溃
                 stats = SyncStats(error=f"同步异常: {exc}")
+        if self.relay is not None:
+            try:
+                self.relay_limits = self.relay.limits()
+            except RelayError:
+                pass
         self.call_from_thread(self._sync_finished, stats)
 
     def _sync_finished(self, stats: SyncStats) -> None:
         self.refresh_contacts()
         if self.current_peer:
             self.render_messages(self.current_peer)
-        if stats.offline:
+        if stats.incompatible:
+            self.set_status(right="中继版本不兼容")
+            self.notify(stats.error, title="中继需升级", severity="error")
+        elif stats.offline:
             self.set_status(right=f"离线模式 · {stats.error}")
             self.notify(f"中继不可达，进入离线模式：{stats.error}", title="离线", severity="warning")
         elif stats.error:
@@ -270,12 +303,23 @@ class WindHearsApp(App):
         text = self.screen.query_one("#input", MsgInput).text.strip("\n")
         if not text.strip():
             return
+        limit = self._max_raw_bytes()
+        if len(text.encode("utf-8")) > limit:
+            self.notify(
+                f"消息过长（{len(text.encode('utf-8')) // 1024} KiB），"
+                f"加密后会超出中继允许的 {self._envelope_limit() // 1024} KiB",
+                severity="error",
+            )
+            return
         self.screen.query_one("#input", MsgInput).load_text("")
         self.send_text_worker(self.current_peer, text)
 
     @work(thread=True, group="send")
     def send_text_worker(self, peer: str, text: str) -> None:
-        ok, err = self._do_send(peer, CONTENT_TEXT, text, [])
+        try:
+            ok, err = self._do_send(peer, CONTENT_TEXT, text, [])
+        except DatabaseClosed:
+            return  # 应用正在退出
         self.call_from_thread(self._send_done, peer, text, ok, err)
 
     def prompt_attach_image(self) -> None:
@@ -292,7 +336,7 @@ class WindHearsApp(App):
         self.push_screen(PathPromptModal("发送图片（输入文件路径）"), _cb)
 
     @work(thread=True, group="send")
-    def send_image_worker(self, peer: str, path: str) -> None:
+    def send_image_worker(self, peer: str, path: str) -> None:  # noqa: C901
         p = Path(path).expanduser()
         ctype = {".png": CONTENT_IMAGE_PNG, ".jpg": CONTENT_IMAGE_JPEG, ".jpeg": CONTENT_IMAGE_JPEG}.get(
             p.suffix.lower()
@@ -305,10 +349,12 @@ class WindHearsApp(App):
         except OSError as exc:
             self.call_from_thread(self.notify, f"读取失败：{exc}", severity="error")
             return
-        if len(raw) > protocol.MAX_IMAGE_BYTES:
+        limit = self._max_raw_bytes()
+        if len(raw) > limit:
             self.call_from_thread(
                 self.notify,
-                f"图片超过 {protocol.MAX_IMAGE_BYTES // (1024 * 1024)} MB 上限（密文会超出 KV 限制）",
+                f"图片超过 {limit // 1024} KiB 上限"
+                f"（加密后密文会超出中继允许的 {self._envelope_limit() // 1024} KiB）",
                 severity="error",
             )
             return
@@ -319,6 +365,18 @@ class WindHearsApp(App):
             attachments.append({"content_type": CONTENT_IMAGE_JPEG, "content": thumb})
         ok, err = self._do_send(peer, ctype, b64, attachments)
         self.call_from_thread(self._send_done, peer, f"[图片 {p.name}]", ok, err)
+
+    def _envelope_limit(self) -> int:
+        """当前中继允许的单条密文字节数（取不到时用协议默认值）。"""
+        limit = self.relay_limits.get("max_envelope_bytes")
+        try:
+            return int(limit) if limit else protocol.DEFAULT_MAX_ENVELOPE_BYTES
+        except (TypeError, ValueError):
+            return protocol.DEFAULT_MAX_ENVELOPE_BYTES
+
+    def _max_raw_bytes(self) -> int:
+        """当前中继允许的原文上限（图片/文本用）。"""
+        return protocol.max_raw_bytes(self._envelope_limit())
 
     @staticmethod
     def _thumbnail_b64(path: Path) -> str | None:
@@ -333,6 +391,28 @@ class WindHearsApp(App):
         except Exception:
             return None
 
+    def _resolve_delivery(self, contact: dict) -> tuple[str, str]:
+        """决定把消息投递到哪个 URL、用哪个令牌。
+
+        返回 (url, token)。
+
+        安全约束（本项目的硬要求）：**本机节点令牌只发给本机中继**。
+        对方名片的 worker_url 是对方可控的字段，早期实现会把本机的 RELAY_TOKEN
+        一起 POST 过去，等于把凭证送到攻击者手里。现在按下面的优先级选令牌：
+
+          1. 联系人自己的信箱密钥 —— 只通行对方那一个信箱（个人节点 / 精细授权）
+          2. 本机节点令牌 —— 仅当目标 URL 就是本机中继（共享中继形态）
+          3. 不带令牌 —— 远端会返回 401，提示用户去要一个信箱密钥
+        """
+        own_url = (self.cfg("worker_url") or "").rstrip("/")
+        url = (contact.get("worker_url") or "").rstrip("/") or own_url
+        inbox_token = (contact.get("inbox_token") or "").strip()
+        if inbox_token:
+            return url, inbox_token
+        if url and own_url and url == own_url:
+            return url, (self.cfg("worker_token") or "").strip()
+        return url, ""
+
     def _do_send(self, peer: str, content_type: str, content: str, attachments: list) -> tuple[bool, str]:
         contact = self.db.get_contact(peer)
         if not contact:
@@ -340,12 +420,17 @@ class WindHearsApp(App):
         payload = build_payload(self.identity, peer, content_type, content, attachments)
         try:
             armored = self._encrypt_to(contact, payload)
-            url = (contact.get("worker_url") or "").rstrip("/")
             if self.relay is None:
                 return False, "未配置 Worker URL（设置 → Worker）"
-            client = self.relay
-            if url and url != self.relay.worker_url:
-                client = RelayClient(url, self.relay.token, proxy=self.relay.proxy)
+            url, token = self._resolve_delivery(contact)
+            if not url:
+                return False, "未配置 Worker URL（设置 → Worker）"
+            # 只有在「URL 相同且令牌相同」时才复用 self.relay（保住 health 缓存）；
+            # 否则按解析出来的令牌另建客户端 —— 否则联系人的信箱密钥会被节点令牌顶掉。
+            if url == self.relay.worker_url and token == (self.relay.token or ""):
+                client = self.relay
+            else:
+                client = RelayClient(url, token or None, proxy=self.relay.proxy)
             client.post_message(peer, armored)
         except (CryptoError, RelayError) as exc:
             return False, str(exc)
@@ -573,6 +658,100 @@ class WindHearsApp(App):
     def _import_done(self, card: dict) -> None:
         self.refresh_contacts()
         self.notify(f"已导入 {card['display_id']}（{card['comm_addr'][:8]}）", title="导入成功")
+
+    # ---- 信箱密钥（两级认证里的「信箱级」） ----
+
+    def issue_own_inbox_token(self) -> None:
+        """在中继上签发「我自己的信箱」密钥。
+
+        这个密钥给联系人用：他们投递到我的信箱时用它，而不是用整个节点的令牌。
+        明文只在这里出现一次（中继侧只存哈希），请自己抄下来分发给可信的人。
+        """
+        if not self.relay or not (self.cfg("worker_token") or "").strip():
+            self.notify(
+                "签发信箱密钥需要节点令牌：请先在 设置 → Worker 填入实例令牌（RELAY_TOKEN）",
+                severity="warning",
+            )
+            return
+        self.issue_token_worker()
+
+    @work(thread=True, group="relay-admin")
+    def issue_token_worker(self) -> None:
+        try:
+            token = self.relay.issue_inbox_token(self.identity.comm_addr)
+        except RelayError as exc:
+            self.call_from_thread(self.notify, f"签发失败：{exc}", severity="error")
+            return
+        self.call_from_thread(self._own_token_issued, token)
+
+    def _own_token_issued(self, token: str) -> None:
+        self.db.set_config("own_inbox_token", token)
+        self.push_screen(
+            NoticeModal(
+                f"你的信箱密钥：\n\n{token}\n\n"
+                "这个密钥只通行你这一个信箱。把它（以及你的 Comm Address）交给联系人，"
+                "对方在 设置 → 联系人信箱密钥 里填上，就能给你发消息而不必拿到整个节点的令牌。\n\n"
+                "注意：明文只显示这一次，中继侧只保存哈希，遗失只能重新签发。",
+                title="信箱密钥已签发",
+            )
+        )
+
+    def revoke_own_inbox_token(self) -> None:
+        if not self.relay:
+            self.notify("未配置 Worker URL", severity="warning")
+            return
+        self.revoke_token_worker()
+
+    @work(thread=True, group="relay-admin")
+    def revoke_token_worker(self) -> None:
+        try:
+            self.relay.revoke_inbox_token(self.identity.comm_addr)
+        except RelayError as exc:
+            self.call_from_thread(self.notify, f"吊销失败：{exc}", severity="error")
+            return
+        self.call_from_thread(self._own_token_revoked)
+
+    def _own_token_revoked(self) -> None:
+        self.db.set_config("own_inbox_token", "")
+        self.notify("信箱密钥已吊销", title="WindHears")
+
+    def set_contact_token_flow(self) -> None:
+        """给某个联系人设置信箱密钥（用于「每人一个节点」的形态）。"""
+        contacts = self.db.list_contacts()
+        if not contacts:
+            self.notify("还没有联系人。先在 设置 → 导入名片 添加对方。", severity="warning")
+            return
+        self.push_screen(ContactPickerModal("选择要设置信箱密钥的联系人", contacts), self._contact_picked)
+
+    def _contact_picked(self, comm_addr: str | None) -> None:
+        if not comm_addr:
+            return
+        contact = self.db.get_contact(comm_addr)
+        if not contact:
+            return
+        self.push_screen(
+            TokenPromptModal(
+                f"为 {contact['display_id']} 设置信箱密钥",
+                current=contact.get("inbox_token") or "",
+                hint=(
+                    "对方在自己的 WindHears 里签发信箱密钥后给你（连同他的 Comm Address）。"
+                    "填上之后，发给这个人的消息会走对方的信箱密钥，"
+                    "不会把你的节点令牌带出去。"
+                ),
+            ),
+            lambda token: self._contact_token_saved(comm_addr, token),
+        )
+
+    def _contact_token_saved(self, comm_addr: str, token: str | None) -> None:
+        if token is None:
+            return  # 取消
+        self.db.set_contact_inbox_token(comm_addr, token)
+        contact = self.db.get_contact(comm_addr)
+        name = contact["display_id"] if contact else comm_addr[:8]
+        if token:
+            self.notify(f"已为 {name} 设置信箱密钥", title="WindHears")
+        else:
+            self.notify(f"已清除 {name} 的信箱密钥", title="WindHears")
 
     # ---- 私钥备份 ----
 

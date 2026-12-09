@@ -85,16 +85,12 @@ def test_health_via_mock_relay_with_hostile_proxy_env(monkeypatch, relay_server)
     from mock_relay import start_mock_relay  # noqa: F401
 
     monkeypatch.setenv("ALL_PROXY", "socks://10.9.9.9:1080")
-    import threading
-    from http.server import ThreadingHTTPServer
-
     import sys
-    sys.path.insert(0, "tests/python")
-    from mock_relay import _Handler
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.store = {}
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    sys.path.insert(0, "tests/python")
+    from mock_relay import start_mock_relay
+
+    server = start_mock_relay()
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}"
         assert RelayClient(url).health()["status"] == "ok"

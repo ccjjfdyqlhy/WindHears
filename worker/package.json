@@ -1,13 +1,14 @@
 {
   "name": "windhears-relay",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "WindHears blind relay: a stateless Cloudflare Worker + KV that only ever touches GPG ciphertext.",
+  "description": "WindHears blind relay: a Cloudflare Worker + Durable Objects that only ever touches GPG ciphertext.",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node ../tests/worker/test_worker.mjs"
+    "test": "node ../tests/worker/test_worker.mjs",
+    "test:integration": "node ../tests/worker/test_integration.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

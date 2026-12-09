@@ -1,9 +1,16 @@
-"""双端端到端测试：alice ↔ bob 通过 Mock 中继完整收发，覆盖同步、确认删除、
+"""双端端到端测试：alice ↔ bob 通过 Mock 中继完整收发，覆盖同步、精确确认删除、
 无法解密密文暂存、未验证发件人等路径。"""
 
 from __future__ import annotations
 
-import time
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from mock_relay import inject_message, message_count  # noqa: E402
+
+GARBAGE = "-----BEGIN PGP MESSAGE-----\n\ngarbage\n=xxxx\n-----END PGP MESSAGE-----"
 
 
 def test_full_exchange_between_two_clients(make_client, relay_server):
@@ -16,7 +23,7 @@ def test_full_exchange_between_two_clients(make_client, relay_server):
 
     # alice → bob
     alice.send_text(bob.identity.comm_addr, "你好 bob，这是第一条 WindHears 消息")
-    assert len(relay_server.store) == 1  # bob 的收件箱里有一封密文
+    assert message_count(relay_server) == 1  # bob 的收件箱里有一封密文
 
     stats = bob.sync()
     assert stats.decrypted == 1
@@ -27,8 +34,8 @@ def test_full_exchange_between_two_clients(make_client, relay_server):
     assert msgs[0]["sender_verified"] == 1  # alice 的签名与名片指纹一致
     assert msgs[0]["direction"] == "in"
 
-    # 第五步：确认删除——中继上 bob 的密文应已被清掉
-    assert len(relay_server.store) == 0
+    # 确认删除——中继上 bob 的密文应已被精确清掉
+    assert message_count(relay_server) == 0
     # 第二次同步不应重复入库
     assert bob.sync().decrypted == 0
 
@@ -38,7 +45,7 @@ def test_full_exchange_between_two_clients(make_client, relay_server):
     assert stats.decrypted == 1
     reply = alice.db.list_messages(bob.identity.comm_addr)
     assert reply[-1]["plaintext_content"] == "收到，alice！"
-    assert len(relay_server.store) == 0
+    assert message_count(relay_server) == 0
 
 
 def test_sync_offline_when_relay_down(make_client, relay_server):
@@ -50,43 +57,46 @@ def test_sync_offline_when_relay_down(make_client, relay_server):
 
 
 def test_undecryptable_envelope_is_quarantined(make_client, relay_server):
+    """解不开的密文：本地留底（undecryptable 表），并从中继清掉。
+
+    KV 版的老行为是「解不开的密文永远删不掉、又因为水位推进而再也拉不到」，
+    结果就是烂在中继里占空间。游标 + 精确删除的版本修掉了这一点：
+    我们既然已经在本地留了密文副本，就可以放心从中继删除。
+    """
     alice = make_client("alice")
     bob = make_client("bob")
-    bob_addr = bob.identity.comm_addr
 
-    # 直接往 bob 的收件箱投一封"损坏"的密文（armor 头合法但内容无效）
-    ts = int(time.time() * 1000)
-    relay_server.store[f"msg:{bob_addr}:{ts:013d}:deadbeefdead"] = (
-        "-----BEGIN PGP MESSAGE-----\n\ngarbage\n=xxxx\n-----END PGP MESSAGE-----"
-    )
+    inject_message(relay_server, bob.identity.comm_addr, GARBAGE)
+    assert message_count(relay_server) == 1
+
     stats = bob.sync()
     assert stats.undecryptable == 1
     assert stats.decrypted == 0
     assert bob.db.undecryptable_count() == 1
     # 暂存后不重复处理
     assert bob.sync().undecryptable == 0
-    # 无法解密的密文不会被确认删除（低于解密水位才清理；这里没有解密任何消息）
-    assert len(relay_server.store) == 1
+    # 密文副本留在了本地，中继上不再占位
+    assert message_count(relay_server) == 0
+    assert bob.db.undecryptable_count() == 1
 
 
-def test_delete_confirmed_only_up_to_decrypted_watermark(make_client, relay_server):
-    """按解密水位确认删除：水位线（含更早的坏消息）都会从中继清除，
-    坏消息的密文副本保留在本地 undecryptable 表中供检查。"""
+def test_delete_is_exact_not_time_watermark(make_client, relay_server):
+    """精确删除：只删我们明确处理过的 key。
+
+    老实现按时间水位删（?before=ts），会把并发到达、还没被我们看到的消息一起删掉。
+    """
     alice = make_client("alice")
     bob = make_client("bob")
     alice.import_card(bob.export_card())  # alice 需要 bob 的公钥才能加密
     bob.import_card(alice.export_card())
-    bob_addr = bob.identity.comm_addr
 
-    bad_ts = int(time.time() * 1000)
-    relay_server.store[f"msg:{bob_addr}:{bad_ts:013d}:badbadbadba"] = (
-        "-----BEGIN PGP MESSAGE-----\n\ngarbage\n=xxxx\n-----END PGP MESSAGE-----"
-    )
-    alice.send_text(bob_addr, "good one")
+    inject_message(relay_server, bob.identity.comm_addr, GARBAGE)
+    alice.send_text(bob.identity.comm_addr, "good one")
+
     stats = bob.sync()
     assert stats.decrypted == 1 and stats.undecryptable == 1
-    # 中继上已按水位清空，坏消息副本在本地
-    assert len(relay_server.store) == 0
+    # 两条都被我们接手过（一条解密成功、一条本地留底），因此都从中继清掉
+    assert message_count(relay_server) == 0
     assert bob.db.undecryptable_count() == 1
     # 再次同步不会重复处理
     again = bob.sync()

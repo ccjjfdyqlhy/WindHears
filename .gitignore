@@ -31,7 +31,6 @@ config.json      # 侧车配置（含 Argon2 盐）
 .DS_Store
 Thumbs.db
 
-# ---- 文档不入库 ----
-README.md
+# ---- 文档不入库（README.md 与 README_zh.md 需要入库）----
 DEPLOY.md
 GAPS.md

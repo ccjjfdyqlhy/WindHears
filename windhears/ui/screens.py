@@ -138,12 +138,28 @@ class SettingsScreen(Screen):
             yield Static("[b]Worker 设置[/b]", classes="section-title")
             yield Input(placeholder="Worker URL（https://…）", id="worker-url")
             yield Input(placeholder="实例令牌（可选，仅部署方设置了 RELAY_TOKEN 时填写）", id="worker-token")
+            yield Input(placeholder="我的信箱密钥（可选；节点没设令牌时用它读自己的信箱）", id="own-inbox-token")
             yield Input(placeholder="出站代理（可选，如 socks5://127.0.0.1:10808；direct=强制直连；留空=跟随系统）", id="proxy-url")
             yield Static(
                 "[dim]切换 Worker 后，请重新导出名片并分发给联系人，"
                 "否则对方的消息仍会投递到旧中继。[/dim]",
                 classes="muted",
             )
+            with Horizontal(classes="settings-buttons"):
+                yield Button("签发我的信箱密钥", id="issue-token")
+                yield Button("吊销我的信箱密钥", id="revoke-token")
+            yield Static("", id="own-token-info")
+            yield Rule()
+            yield Static("[b]联系人信箱密钥[/b]", classes="section-title")
+            yield Static(
+                "[dim]两种部署形态都靠这一栏打通：\n"
+                "· 共享中继：所有联系人用同一个 Worker URL，实例令牌即可，无需填这里；\n"
+                "· 每人一个节点：联系人有自己的 Worker URL，需要把他的信箱密钥填在这里，"
+                "发消息时才会带上（也不会把你的实例令牌带出去）。[/dim]",
+                classes="muted",
+            )
+            with Horizontal(classes="settings-buttons"):
+                yield Button("设置联系人信箱密钥…", id="set-contact-token")
             with Horizontal(classes="settings-buttons"):
                 yield Button("保存设置", id="save", variant="primary")
 
@@ -161,7 +177,12 @@ class SettingsScreen(Screen):
         self.query_one("#auto-sync", Switch).value = app.cfg("auto_sync", "1") == "1"
         self.query_one("#worker-url", Input).value = app.cfg("worker_url", "") or ""
         self.query_one("#worker-token", Input).value = app.cfg("worker_token", "") or ""
+        self.query_one("#own-inbox-token", Input).value = app.cfg("own_inbox_token", "") or ""
         self.query_one("#proxy-url", Input).value = app.cfg("proxy_url", "") or ""
+        own = (app.cfg("own_inbox_token", "") or "").strip()
+        self.query_one("#own-token-info", Static).update(
+            "[dim]已保存的信箱密钥：[/dim]" + (f"[green]{own[:8]}…[/green]" if own else "[dim]（未签发）[/dim]")
+        )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
@@ -171,6 +192,12 @@ class SettingsScreen(Screen):
             self.app.import_card_flow()
         elif bid == "backup-key":
             self.app.backup_key_flow()
+        elif bid == "issue-token":
+            self.app.issue_own_inbox_token()
+        elif bid == "revoke-token":
+            self.app.revoke_own_inbox_token()
+        elif bid == "set-contact-token":
+            self.app.set_contact_token_flow()
         elif bid == "save":
             self._save()
 
@@ -182,6 +209,7 @@ class SettingsScreen(Screen):
                 "auto_sync": self.query_one("#auto-sync", Switch).value,
                 "worker_url": self.query_one("#worker-url", Input).value.strip(),
                 "worker_token": self.query_one("#worker-token", Input).value.strip(),
+                "own_inbox_token": self.query_one("#own-inbox-token", Input).value.strip(),
                 "proxy_url": self.query_one("#proxy-url", Input).value.strip(),
             }
         )

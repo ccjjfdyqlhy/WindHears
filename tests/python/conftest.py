@@ -47,11 +47,11 @@ class Client:
         self.relay = RelayClient(relay_url)
         self.passphrase = passphrase
 
-    def export_card(self) -> dict:
+    def export_card(self, worker_url: str | None = None) -> dict:
         pubkey = self.gpg.export_public_armored(self.identity.fingerprint)
         return build_card(
             self.identity,
-            self.relay.worker_url,
+            worker_url or self.relay.worker_url,
             pubkey,
             lambda data: self.gpg.sign_detached(data, self.identity),
         )

@@ -12,7 +12,7 @@ import time
 
 from textual.widgets import Input
 
-from mock_relay import start_mock_relay  # noqa: F401  (conftest 已注入路径)
+from mock_relay import message_count, start_mock_relay  # noqa: F401  (conftest 已注入路径)
 
 from windhears import paths
 from windhears.app import WindHearsApp
@@ -93,7 +93,7 @@ def test_tui_full_flow(tmp_path, monkeypatch, relay_server, make_client):
             await pilot.click("#input")
             app.screen.query_one("#input", MsgInput).load_text("你好 bob，来自 TUI 的第一条消息")
             await pilot.press("ctrl+enter")
-            assert await wait_for(lambda: len(relay_server.store) == 1, pilot), "密文应到达中继"
+            assert await wait_for(lambda: message_count(relay_server) == 1, pilot), "密文应到达中继"
 
         # ---------- bob 解密并回复 ----------
         stats = bob.sync()
@@ -130,7 +130,9 @@ def test_tui_full_flow(tmp_path, monkeypatch, relay_server, make_client):
                 pilot,
                 timeout=25,
             ), "自动同步后应收到 bob 的回复"
-            # 中继应已被确认删除清空
-            assert len(relay_server.store) == 0
+            # 中继应已被确认删除清空（删除发生在解密入库之后，所以要等它跑完）
+            assert await wait_for(lambda: message_count(relay_server) == 0, pilot, timeout=25), (
+                "同步完成后中继应被精确清空"
+            )
 
     asyncio.run(scenario())

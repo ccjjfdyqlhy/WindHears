@@ -142,3 +142,90 @@ class ImportPreviewModal(ModalScreen[bool]):
     def on_key(self, event) -> None:
         if event.key == "escape":
             self.dismiss(False)
+
+
+class ContactPickerModal(ModalScreen[str | None]):
+    """从联系人里挑一个（用于设置该联系人的信箱密钥）。"""
+
+    def __init__(self, title: str, contacts: list[dict]):
+        super().__init__()
+        self.title_text = title
+        # [(显示文本, comm_addr), ...]；空列表时禁用选择
+        self.options = [
+            (f"{c['display_id']} ({c['comm_addr'][:8]})", c["comm_addr"]) for c in contacts
+        ]
+
+    def compose(self) -> ComposeResult:
+        from textual.widgets import Select
+
+        with Vertical(classes="dialog dialog-wide"):
+            yield Label(f"[b]{escape(self.title_text)}[/b]")
+            if not self.options:
+                yield Label("[yellow]还没有联系人。先导入对方的名片。[/yellow]")
+                yield Button("关闭", id="cancel")
+                return
+            yield Select(self.options, id="contact-select", prompt="选择联系人", allow_blank=True)
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("确定", id="ok", variant="primary")
+                yield Button("取消", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            value = self.query_one("#contact-select", Select).value
+            self.dismiss(value if isinstance(value, str) else None)
+        else:
+            self.dismiss(None)
+
+    def on_key(self, event) -> None:
+        if event.key == "escape":
+            self.dismiss(None)
+
+
+class TokenPromptModal(ModalScreen[str | None]):
+    """输入/查看一个信箱密钥。
+
+    返回值语义：
+      - 字符串 → 保存为该联系人的信箱密钥
+      - 空串   → 清除该联系人的信箱密钥
+      - None   → 取消，什么都不改
+    """
+
+    def __init__(self, title: str, current: str = "", hint: str = ""):
+        super().__init__()
+        self.title_text = title
+        self.current = current or ""
+        self.hint = hint
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog dialog-wide"):
+            yield Label(f"[b]{escape(self.title_text)}[/b]")
+            if self.hint:
+                yield Label(escape(self.hint))
+            yield Input(
+                value=self.current,
+                placeholder="对方的信箱密钥（对方在 WindHears 里签发后给你）",
+                id="token-input",
+            )
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("保存", id="ok", variant="primary")
+                yield Button("清除", id="clear")
+                yield Button("取消", id="cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#token-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip())
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id
+        if bid == "ok":
+            self.dismiss(self.query_one("#token-input", Input).value.strip())
+        elif bid == "clear":
+            self.dismiss("")
+        else:
+            self.dismiss(None)
+
+    def on_key(self, event) -> None:
+        if event.key == "escape":
+            self.dismiss(None)

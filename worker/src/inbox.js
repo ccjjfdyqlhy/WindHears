@@ -125,13 +125,14 @@ export class Inbox {
     const inboxHash = await this._getMeta("inbox_token_hash");
     const nodeHash = this.env.RELAY_TOKEN ? await hashToken(this.env.RELAY_TOKEN) : null;
 
-    if (presented) {
-      const presentedHash = await hashToken(presented);
-      if (nodeHash && safeEqualHex(presentedHash, nodeHash)) return true;
-      if (inboxHash && safeEqualHex(presentedHash, inboxHash)) return true;
-      return false;
-    }
-    return !nodeHash && !inboxHash;
+    // 节点与本信箱都没配令牌 → 完全开放，带不带令牌都放行。
+    // （否则「客户端还留着旧令牌、节点却已开放」的用户会莫名收到 401。）
+    if (!nodeHash && !inboxHash) return true;
+    if (!presented) return false;
+    const presentedHash = await hashToken(presented);
+    if (nodeHash && safeEqualHex(presentedHash, nodeHash)) return true;
+    if (inboxHash && safeEqualHex(presentedHash, inboxHash)) return true;
+    return false;
   }
 
   /** 节点级管理操作（签发/吊销信箱密钥）要求节点令牌。 */
